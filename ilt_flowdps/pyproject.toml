@@ -13,6 +13,8 @@ dependencies = ["torch>=2.1", "numpy", "scipy", "matplotlib", "pillow", "tqdm",
 
 [project.scripts]
 ilt-flowdps-benchmark = "ilt_flowdps.benchmark.cli:main"
+ilt-flowdps-compare = "ilt_flowdps.benchmark.compare_sft:main"
+ilt-flowdps-tv-trace = "ilt_flowdps.benchmark.trace_proxy_tv:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]

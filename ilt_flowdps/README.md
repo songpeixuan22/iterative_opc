@@ -127,6 +127,7 @@ feature-high；需根据实际训练设置选择 `--rf-encoding` 和 `--rf-polar
   -BinaryWeight 0.001 `
   -AreaWeight 0.08 `
   -FlowSteps 250 `
+  -FlowInnerSolver 'gradient' `
   -SocsInnerSteps 1 `
   -ProxyInnerSteps 1 `
   -DpsScale 1.0 `
@@ -185,3 +186,24 @@ python -m unittest discover -s ilt_flowdps/tests -v
 
 测试验证正则梯度、Adam TV 与原 PixelILT 的一致性、早停/固定步数、采样次数及
 不经过 RF 反传。真实 checkpoint 的短 GPU smoke 只能验证运行路径，不能代表算法收敛。
+
+## RF/SFT 验证链
+
+RF＋逐 NFE Proxy-TV、原始/SFT 权重对比、样本选择和 TV 时间曲线的说明及全部
+PowerShell 参数见 [VALIDATION.md](VALIDATION.md)。此推理链无需导入 SFT 训练器。
+`--flow-inner-solver proxy-tv` 是新增的 FlowDPS 内循环选项；默认 `gradient` 保持原方法。
+新版 RF/SFT 使用 `--rf-encoding signed --rf-polarity feature-low`。例如：
+
+```bash
+bash ilt_flowdps/run_benchmark.sh --methods proxy-flowdps \
+  --rf-checkpoint /path/to/best.pt --flow-inner-solver proxy-tv \
+  --flow-steps 15 --proxy-inner-steps 10 --rf-encoding signed --rf-polarity feature-low
+```
+
+内循环使用滤波 logits、Adam、TV=0.01、binary=0.001、area=0.08，每个 NFE 重新开始
+cosine/beta 日程；包括第 0 步端点候选，按硬 mask 的印刷 IoU 选取软 mask，随后重新组合噪声。
+此分支不使用 gradient 分支的 scale、RMS 裁剪或 clean-weight 修正。
+`--tv-weight` 等基线参数不会覆盖它。RF 和 Proxy 参数冻结，仅对 mask logits 求梯度。
+
+兼容旧 RF 与 `diffusion4ILT-flow` objective_version=2 的 RF/reflow/SFT 权重；严格核对
+过程、identity、网格及 state_dict，EMA 优先，不自动转换未知模型。

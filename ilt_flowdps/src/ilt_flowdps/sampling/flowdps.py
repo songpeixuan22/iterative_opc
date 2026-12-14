@@ -19,6 +19,11 @@ class FlowConfig:
     encoding: str = "signed"
     polarity: str = "feature-high"
     log_every: int = 10
+    inner_solver: str = "gradient"
+
+    def __post_init__(self):
+        if self.inner_solver not in ("gradient", "proxy-tv"):
+            raise ValueError("inner_solver must be 'gradient' or 'proxy-tv'")
 
 
 def _endpoint_descent(endpoint, objective, beta, time_weight, config):
@@ -53,18 +58,31 @@ def sample_flowdps(prior, objective, initial_noise, config, *, label, show_progr
             # at the noise endpoint, where (1-t)/t^2 is singular.
             time_weight = (1.0 - time) / max(time, config.min_clean_weight) ** 2
             clean_step = dt * config.scale / (next_time * config.inner_steps)
-            for _ in range(config.inner_steps):
-                gradient, loss, rms = _endpoint_descent(clean, objective, beta, time_weight, config)
-                clean = clean - clean_step * gradient
+            if config.inner_solver == "proxy-tv":
+                from .proxy_tv import proxy_tv_config, refine_proxy_tv
+                mask, loss, tv = refine_proxy_tv(
+                    to_mask(clean, config.encoding, config.polarity), objective.optics,
+                    objective.target, proxy_tv_config(config.inner_steps))
+                if config.encoding == "signed":
+                    value = 1.0 - 2.0 * mask if config.polarity == "feature-low" else 2.0 * mask - 1.0
+                else:
+                    value = 1.0 - mask if config.polarity == "feature-low" else mask
+                clean = value[None, None]
+            else:
+                for _ in range(config.inner_steps):
+                    gradient, loss, rms = _endpoint_descent(clean, objective, beta, time_weight, config)
+                    clean = clean - clean_step * gradient
             state = next_time * clean + (1.0 - next_time) * noise
 
             completed = step + 1
             if completed == 1 or completed % config.log_every == 0 or completed == config.steps:
-                loss_value, rms_value = torch.stack((loss, rms)).tolist()
+                loss_value = float(loss)
+                diagnostics = (dict(guidance_rms_before_clip=float(rms))
+                               if config.inner_solver == "gradient" else dict(
+                                   inner_solver="proxy-tv", tv_steps=tv["steps"], tv_best_step=tv["best_step"]))
                 if not torch.isfinite(state).all().item():
                     raise FloatingPointError(f"{label}: non-finite RF state at step {completed}")
-                history.append(dict(step=completed, time=time, loss=loss_value,
-                                    guidance_rms_before_clip=rms_value))
+                history.append(dict(step=completed, time=time, loss=loss_value, **diagnostics))
                 if show_progress:
                     progress.set_postfix(loss=f"{loss_value:.5f}", refresh=False)
             progress.update()
