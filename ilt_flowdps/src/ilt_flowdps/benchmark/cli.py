@@ -14,6 +14,7 @@ from ..physics.pixel_ilt import optimize_mask
 from ..physics.regularizers import SPATIAL_PENALTIES
 from ..prior.checkpoint import DEFAULT_RF_CHECKPOINT, load_prior
 from ..sampling.flowdps import FlowConfig, sample_flowdps
+from ..sampling.proxy_tv import proxy_tv_config
 from ..sampling.flowlps import LPSConfig, sample_flowlps
 from ..sampling.flowsgs import SGSConfig, sample_flowsgs
 from .layout import TARGET_LAYOUTS
@@ -52,6 +53,8 @@ def _arguments(argv=None):
     parser.add_argument("--binary-weight", type=float, default=OptimizationConfig.binary_weight)
     parser.add_argument("--area-weight", type=float, default=OptimizationConfig.area_weight)
     parser.add_argument("--flow-steps", type=int, default=250)
+    parser.add_argument("--flow-inner-solver", choices=("gradient", "proxy-tv"), default="gradient",
+                        help="FlowDPS clean-endpoint solver; proxy-tv reproduces the SFT inference inner loop.")
     parser.add_argument("--inner-steps", type=int, default=1,
                         help="Shared fallback for the number of optical updates per Euler step.")
     parser.add_argument("--socs-inner-steps", type=int,
@@ -192,6 +195,7 @@ def main(argv=None):
     sgs_cfg = SGSConfig(steps=args.sgs_steps, likelihood_steps=args.sgs_likelihood_steps,
                         prior_steps=args.sgs_prior_steps)
     flow_cfg = FlowConfig(steps=args.flow_steps, inner_steps=args.inner_steps,
+                          inner_solver=args.flow_inner_solver,
                           scale=args.dps_scale, max_guidance_rms=args.max_guidance_rms,
                           min_clean_weight=args.flow_min_clean_weight,
                           hardening_fraction=cfg.hardening_fraction,
@@ -246,12 +250,16 @@ def main(argv=None):
         boundary_mode=proxy.config.boundary_mode, proxy_threshold=proxy.threshold,
         proxy_checkpoint=str(args.proxy_checkpoint.resolve()),
         proxy_strict_load=not args.allow_proxy_basis_mismatch, rf_checkpoint=prior_metadata,
-        flow_guidance="clean_endpoint_jacobian_approximation",
+        flow_guidance=("pixelilt_adam_clean_endpoint" if args.flow_inner_solver == "proxy-tv"
+                       else "clean_endpoint_jacobian_approximation"),
         layout=args.layout, target_source=target_source,
         ilt=asdict(pixel_cfg), spatial_penalty_weights=weights, wavelet_levels=args.wavelet_levels,
         flowdps_mask_penalty_weights=dict(tv=cfg.tv_weight, binary=cfg.binary_weight, area=cfg.area_weight),
         flow=asdict(flow_cfg), solver="euler",
         flow_inner_steps_by_method={method: config.inner_steps for method, config in dps_configs.items()},
+        flow_inner_optimizer_by_method={method: asdict(proxy_tv_config(config.inner_steps))
+                                        for method, config in dps_configs.items()
+                                        if config.inner_solver == "proxy-tv"},
         flowlps=asdict(lps_cfg), flowsgs=asdict(sgs_cfg),
         proxy_baseline_target_as_mask=baseline,
     ))
@@ -279,7 +287,8 @@ def main(argv=None):
                         f"{lps_cfg.proximal_steps} proximal updates per step")
         else:
             limit = method_flow.steps
-            schedule = f"Euler {limit} steps, {method_flow.inner_steps} optical update(s) per step"
+            schedule = (f"Euler {limit} steps, {method_flow.inner_steps} optical update(s) per step, "
+                        f"inner solver={method_flow.inner_solver}")
         _announce(f"START {group} | {schedule}")
 
         def on_step(completed):
@@ -296,6 +305,7 @@ def main(argv=None):
             metrics, mask, printed, aerial = evaluate(proxy, hard_mask, target_np)
         stats = dict(method=method, algorithm=algorithm, **timing,
                      flow_inner_steps=method_flow.inner_steps if algorithm == "flowdps" else None,
+                     flow_inner_solver=method_flow.inner_solver if algorithm == "flowdps" else None,
                      ms_per_step=1000 * timing["seconds"] / timing["steps"],
                      steps_per_second=timing["steps"] / timing["seconds"], **metrics)
         folder = output / method

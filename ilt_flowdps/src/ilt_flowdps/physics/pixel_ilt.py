@@ -1,4 +1,5 @@
 from functools import partial
+from time import perf_counter
 
 import torch
 from hopkins.resist import hard_resist, soft_resist
@@ -21,8 +22,14 @@ def _converged(history, config):
 
 
 def optimize_mask(imaging, target, cfg, penalty, weight, *, label, on_step, show_progress,
-                  wavelet_levels=3):
+                  wavelet_levels=3, record_every=None, on_record=None):
     """PixelILT schedule with a selectable differentiable mask penalty."""
+    if record_every is not None and (type(record_every) is not int or record_every <= 0):
+        raise ValueError("record_every must be a positive integer or None")
+    timed = record_every is not None or on_record is not None
+    if timed and target.is_cuda:
+        torch.cuda.synchronize(target.device)
+    started, previous_time = perf_counter(), 0.0
     mask_model = FilteredMask(target, cfg.mask_filter_sigma_px, cfg.border_margin_px).to(target.device)
     optimizer = torch.optim.Adam(mask_model.parameters(), lr=cfg.learning_rate)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(
@@ -60,7 +67,9 @@ def optimize_mask(imaging, target, cfg, penalty, weight, *, label, on_step, show
             if on_step is not None:
                 on_step(completed)
             progress.update()
-            if step % cfg.log_every != 0 and completed != cfg.iterations:
+            scheduled = (completed % record_every == 0 if record_every is not None
+                         else step % cfg.log_every == 0)
+            if not scheduled and completed != cfg.iterations:
                 continue
 
             with torch.no_grad():
@@ -74,7 +83,16 @@ def optimize_mask(imaging, target, cfg, penalty, weight, *, label, on_step, show
                        mask_beta=mask_beta, resist_beta=resist_beta, gradient_norm=grad_norm,
                        learning_rate=optimizer.param_groups[0]["lr"],
                        **{name: float(value) for name, value in parts.items()})
+            if timed:
+                if target.is_cuda:
+                    torch.cuda.synchronize(target.device)
+                elapsed = perf_counter() - started
+                row.update(elapsed_seconds=elapsed, interval_seconds=elapsed - previous_time,
+                           best_iou=best_iou, best_step=best_step)
+                previous_time = elapsed
             history.append(row)
+            if on_record is not None:
+                on_record(dict(row))
             if show_progress:
                 progress.set_postfix(loss=f"{row['loss']:.5f}", iou=f"{iou:.5f}", refresh=False)
             if (cfg.early_stop and step >= max(cfg.early_stop_min_step, hardening)
@@ -83,4 +101,7 @@ def optimize_mask(imaging, target, cfg, penalty, weight, *, label, on_step, show
                 if convergence_hits >= cfg.early_stop_patience:
                     stop_reason = "early convergence: fixed-beta loss/IoU/mask-change plateau"
                     break
-    return best_mask, history, dict(steps=completed, stop_reason=stop_reason, best_step=best_step)
+    timing = dict(steps=completed, stop_reason=stop_reason, best_step=best_step)
+    if timed:
+        timing["elapsed_seconds"] = history[-1]["elapsed_seconds"]
+    return best_mask, history, timing
