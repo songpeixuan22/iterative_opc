@@ -1,0 +1,33 @@
+{
+  "mapping": "layout -> corrected_mask (both 1=feature)",
+  "grid_size": 800,
+  "layout_root": "E:\\diffusio4ilt_dataset\\layout\\png",
+  "mask_root": "E:\\diffusio4ilt_dataset\\corrected_mask\\png",
+  "split_json": "D:\\Sync\\project\\diffusion4ilt\\Hopkins_ILT\\supervised_baseline\\splits.json",
+  "splits": {
+    "train": 8000,
+    "val": 1000,
+    "test": 1000
+  },
+  "model": {
+    "type": "UNet",
+    "base_channels": 32,
+    "params": 7762465
+  },
+  "loss": "BCEWithLogits + (1 - soft Dice)",
+  "args": {
+    "layout_root": "E:\\diffusio4ilt_dataset\\layout\\png",
+    "mask_root": "E:\\diffusio4ilt_dataset\\corrected_mask\\png",
+    "split_json": "D:\\Sync\\project\\diffusion4ilt\\Hopkins_ILT\\supervised_baseline\\splits.json",
+    "out_dir": "D:\\Sync\\project\\diffusion4ilt\\Hopkins_ILT\\supervised_baseline\\runs\\unet_base32",
+    "base_channels": 32,
+    "crop_size": 256,
+    "batch_size": 8,
+    "epochs": 20,
+    "lr": 0.001,
+    "val_images": 100,
+    "steps_per_epoch": null,
+    "seed": 0,
+    "device": null
+  }
+}

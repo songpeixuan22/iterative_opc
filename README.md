@@ -7,6 +7,9 @@
 - [`ILT/`](ILT/)：像素型 ILT 优化（mask 参数化、损失、Adam 循环）。
 - [`ilt_flowdps/`](ilt_flowdps/)：SOCS/Proxy 的 TV、小波、拉普拉斯 ILT，以及实验性
   FlowDPS / FlowLPS / FlowSGS 对比；包含统一 Proxy 评价、耗时与 mask 可视化。
+- [`supervised_baseline/`](supervised_baseline/)：数据驱动的监督基线，用标准 U-Net
+  直接学习 layout → ILT 修正掩膜的映射；含训练/评估脚本与
+  [REPORT.md](supervised_baseline/REPORT.md)。
 - [`Hopkins_surrogate/`](Hopkins_surrogate/)：当前默认代理模型
   （K=8 SOCS + 轻量残差 CNN，**无核修正**），干式空气数据集 `slitho_air.slo`。
 - [`docs/reports/k8_cnn_default_report.html`](docs/reports/k8_cnn_default_report.html)：

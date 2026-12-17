@@ -1,0 +1,25 @@
+{
+  "checkpoint": "D:\\Sync\\project\\diffusion4ilt\\Hopkins_ILT\\supervised_baseline\\runs\\unet_base32\\best.pt",
+  "epoch": 16,
+  "split": "test",
+  "n_images": 1000,
+  "mapping": "layout -> corrected_mask (both 1=feature)",
+  "mask": {
+    "iou": 0.7141335301843864,
+    "dice": 0.8325121159555454
+  },
+  "printability": {
+    "unet_mask": {
+      "feature_iou": 0.8395951638365299,
+      "cd_nm": 6.533263183034511
+    },
+    "gt_mask": {
+      "feature_iou": 0.945170585253966,
+      "cd_nm": 2.4106308122535767
+    },
+    "layout_baseline": {
+      "feature_iou": 0.6394742750622424,
+      "cd_nm": 20.29143260123665
+    }
+  }
+}

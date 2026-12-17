@@ -27,3 +27,5 @@ ilt_flowdps/run/
 docs/reports/air_proxy_versions.html
 docs/reports/air_proxy_versions_trends.png
 docs/reports/ilt_mask_validation/
+
+supervised_baseline/runs/
