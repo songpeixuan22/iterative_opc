@@ -1,6 +1,6 @@
-"""CPU checks for true 10-step checkpoints, elapsed times, and saved validation selection."""
+"""CPU checks for per-step masks, geometry, timing, and shared validation selection."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 import csv
 import io
@@ -18,7 +18,7 @@ import torch
 from ilt_flowdps.benchmark.trace_proxy_tv import main, mean_curve, prepare, run_trace
 from ilt_flowdps.data.validation import select_validation_targets, sha256
 from ilt_flowdps.physics.pixel_ilt import optimize_mask
-from ilt_flowdps.sampling.proxy_tv import proxy_tv_config
+from ilt_flowdps.training.proxy_tv import proxy_tv_config
 
 
 class Proxy(torch.nn.Module):
@@ -104,14 +104,18 @@ class ProxyTVTraceTests(unittest.TestCase):
             run_trace(args, cfg, targets, plan)
         with (args.output / "curve.csv").open() as stream:
             rows = list(csv.DictReader(stream))
-        self.assertEqual([row["sample_id"] for row in rows], ["4"] * 3 + ["2"] * 3)
-        self.assertEqual([int(row["step"]) for row in rows], [10, 20, 23] * 2)
-        for start in (0, 3):
-            times = [float(row["elapsed_seconds"]) for row in rows[start:start+3]]
+        self.assertEqual([row["sample_id"] for row in rows], ["4"] * 23 + ["2"] * 23)
+        self.assertEqual([int(row["step"]) for row in rows], list(range(1, 24)) * 2)
+        for start in (0, 23):
+            times = [float(row["elapsed_seconds"]) for row in rows[start:start+23]]
             self.assertEqual(times, sorted(times))
         with (args.output / "mean_curve.csv").open() as stream:
             average = list(csv.DictReader(stream))
-        self.assertEqual([int(row["samples"]) for row in average], [2, 2, 2])
+        self.assertEqual([int(row["samples"]) for row in average], [2] * 23)
+        self.assertTrue(all("mean_relative_perimeter_density" in row for row in average))
+        self.assertTrue((args.output / "samples/4/steps/step_000001/mask.png").exists())
+        self.assertTrue((args.output / "samples/2/steps/step_000023/mask.png").exists())
+        self.assertTrue(all(float(row["optimization_seconds"]) <= float(row["elapsed_seconds"]) for row in rows))
         with (args.output / "summary.csv").open() as stream:
             summary = list(csv.DictReader(stream))
         self.assertTrue(all(int(row["steps"]) == 23 and int(row["rf_evaluations"]) == 0 for row in summary))
@@ -123,9 +127,10 @@ class ProxyTVTraceTests(unittest.TestCase):
         cfg, targets, plan = prepare(args)
 
         def fail_after_record(*params, **kwargs):
-            if "on_record" in kwargs:
-                kwargs["on_record"](dict(step=10, iou=0.5, best_iou=0.5,
-                                         elapsed_seconds=1.0, interval_seconds=1.0))
+            if kwargs.get("on_snapshot"):
+                kwargs["on_snapshot"](dict(step=1, iou=0.5, best_iou=0.5, optimization_seconds=1.0,
+                                           elapsed_seconds=1.0, interval_seconds=1.0),
+                                        torch.zeros(32, 32), torch.zeros(32, 32))
                 raise RuntimeError("test interruption")
             return None  # Warmup is intentionally empty in this failure fixture.
 
@@ -139,6 +144,33 @@ class ProxyTVTraceTests(unittest.TestCase):
         status = json.loads((args.output / "run_status.json").read_text())
         self.assertEqual(status["status"], "failed")
         self.assertEqual(status["recorded_points"], 1)
+
+    def test_save_interval_keeps_all_metrics_and_always_saves_final_mask(self):
+        for interval, expected in ((5, [5, 10, 12]), (99, [12])):
+            args = self.fixture()
+            args.max_iterations, args.max_samples = 12, 1
+            args.save_every, args.save_images = interval, False
+            cfg, targets, plan = prepare(args)
+            self.assertEqual(plan["mask_save_every"], interval)
+            with patch("ilt_flowdps.benchmark.trace_proxy_tv.load_optics", return_value={"proxy": Proxy()}), \
+                    patch("hopkins_surrogate.checkpoint.kernel_fingerprint", return_value={"test": 1}), \
+                    redirect_stdout(io.StringIO()):
+                run_trace(args, cfg, targets, plan)
+            with (args.output / "curve.csv").open() as stream:
+                rows = list(csv.DictReader(stream))
+            self.assertEqual([int(row["step"]) for row in rows], list(range(1, 13)))
+            self.assertEqual([int(row["step"]) for row in rows if row["mask_saved"] == "True"], expected)
+            self.assertTrue(all("relative_perimeter_density" in row for row in rows))
+            self.assertTrue(all(not row["mask_path"] for row in rows if row["mask_saved"] == "False"))
+            masks = sorted((args.output / "samples/4/steps").glob("*/mask.png"))
+            self.assertEqual([int(path.parent.name.split("_")[1]) for path in masks], expected)
+            self.assertFalse(any((args.output / "samples/4/steps").glob("*/proxy_printed.png")))
+
+    def test_zero_save_interval_is_rejected_before_preflight(self):
+        with patch("ilt_flowdps.benchmark.trace_proxy_tv.prepare") as preflight, \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(["--sft-run-dir", "unused", "--save-every", "0"])
+        preflight.assert_not_called()
 
 
 if __name__ == "__main__":

@@ -1,4 +1,4 @@
-"""Record standalone Proxy-TV's current print IoU and cumulative time every 10 updates."""
+"""Record Proxy-TV IoU, geometry and current hard masks after every update."""
 
 import argparse
 from dataclasses import asdict, replace
@@ -11,19 +11,24 @@ import statistics
 import torch
 
 from ..data.paired_png import read_png
-from ..data.validation import select_validation_targets, sha256
+from ..data.validation import select_validation_targets, selection_manifest, sha256
+from ..physics.geometry import SUMMARY_FIELDS, geometry_contract
 from ..physics.lithography import load_optics
 from ..physics.pixel_ilt import optimize_mask
-from .validation_config import evaluation_device
 from ..sampling.proxy_tv import proxy_tv_config
+from .validation_config import evaluation_device
 from .report import evaluate, save_evaluation, write_csv, write_json
+from .snapshots import RECORDING_CONTRACT, SnapshotRecorder
 
 
 ROOT = Path(__file__).resolve().parents[4]
-RECORD_EVERY = 10
+RECORD_EVERY = 1
 
 
 def prepare(args):
+    save_every = getattr(args, "save_every", 1)
+    if type(save_every) is not int or save_every <= 0:
+        raise ValueError("save_every must be a positive integer")
     source = args.sft_run_dir / "run_config.json"
     record = json.loads(source.read_text(encoding="utf-8"))
     samples, targets = select_validation_targets(record, args.target_dir, args.max_samples)
@@ -34,6 +39,10 @@ def prepare(args):
     return cfg, targets, dict(
         reference_run=args.sft_run_dir.name, reference_config_sha256=sha256(source),
         samples=samples, sample_count=len(samples),
+        sample_selection=selection_manifest(record, samples),
+        geometry=geometry_contract(), mask_save_every=save_every,
+        recording_contract=dict(RECORDING_CONTRACT, masks="interval_plus_last",
+                                mask_save_every=save_every, mask_save_last=True),
         saved_validation_count=len(record["contract"]["validation_ids"]),
         sampling_policy="saved_validation_order_prefix", seed=record["config"]["seed"],
         image_size=record["config"]["image_size"], noise_used=False,
@@ -47,13 +56,21 @@ def mean_curve(rows):
     groups = {}
     for row in rows:
         groups.setdefault(row["step"], []).append(row)
-    return [dict(step=step, samples=len(group),
+    result = [dict(step=step, samples=len(group),
                  mean_iou=statistics.mean(row["iou"] for row in group),
                  std_iou=statistics.pstdev(row["iou"] for row in group),
                  mean_best_recorded_iou=statistics.mean(row["best_iou"] for row in group),
                  mean_elapsed_seconds=statistics.mean(row["elapsed_seconds"] for row in group),
                  mean_interval_seconds=statistics.mean(row["interval_seconds"] for row in group))
             for step, group in sorted(groups.items())]
+    for item in result:
+        group = groups[item["step"]]
+        item["mean_optimization_seconds"] = statistics.mean(row["optimization_seconds"] for row in group)
+        item["geometry_valid_samples"] = sum(bool(row.get("geometry_valid")) for row in group)
+        for key in SUMMARY_FIELDS:
+            values = [row[key] for row in group if row.get(key) is not None]
+            item[f"mean_{key}"] = statistics.mean(values) if values else None
+    return result
 
 
 def run_trace(args, cfg, targets, plan):
@@ -65,6 +82,7 @@ def run_trace(args, cfg, targets, plan):
     if output.exists() and any(output.iterdir()):
         raise ValueError("Output directory must be fresh")
     output.mkdir(parents=True, exist_ok=True)
+    write_json(output / "sample_manifest.json", plan["sample_selection"])
     write_json(output / "run_status.json", dict(status="running", completed_samples=0))
     all_rows, summaries = [], []
     try:
@@ -82,7 +100,8 @@ def run_trace(args, cfg, targets, plan):
                         basis_matches_checkpoint=basis == plan["training_optics"]["expected_basis"],
                         runtime=dict(torch=str(torch.__version__), dtype="float32", batch_size=1,
                                      cpu_threads=torch.get_num_threads(),
-                                     idle_seconds=0, cooldown_seconds=0))
+                                     idle_seconds=0,
+                                     cooldown_seconds=0))
             write_json(output / "run_config.json", plan)
             proxy = optics
             for number, sample in enumerate(plan["samples"], 1):
@@ -91,6 +110,7 @@ def run_trace(args, cfg, targets, plan):
                 if number == 1:
                     optimize_mask(proxy, target, replace(cfg, iterations=1), "tv", cfg.tv_weight,
                                   label="warmup", on_step=None, show_progress=False)
+
                 folder = output / "samples" / sample_id
                 folder.mkdir(parents=True)
                 current = []
@@ -106,12 +126,18 @@ def run_trace(args, cfg, targets, plan):
                           f"elapsed={row['elapsed_seconds']:.3f}s | interval={row['interval_seconds']:.3f}s",
                           flush=True)
 
+                recorder = SnapshotRecorder(folder, target.cpu().numpy().astype(bool),
+                                            optics.pixel_size_nm, args.save_images, on_record,
+                                            save_every=plan["mask_save_every"], final_step=cfg.iterations)
                 mask, history, timing = optimize_mask(
                     proxy, target, cfg, "tv", cfg.tv_weight, label=f"proxy-tv/{sample_id}",
-                    on_step=None, show_progress=False, record_every=RECORD_EVERY, on_record=on_record)
+                    on_step=None, show_progress=False, record_every=RECORD_EVERY, on_snapshot=recorder)
                 summaries.append(dict(sample_id=sample_id, steps=timing["steps"],
                                       best_step=timing["best_step"], best_recorded_iou=max(row["iou"] for row in history),
                                       last_step_iou=history[-1]["iou"], elapsed_seconds=timing["elapsed_seconds"],
+                                      optimization_seconds=timing["optimization_seconds"],
+                                      diagnostic_seconds=timing["diagnostic_seconds"],
+                                      total_wall_seconds=timing["total_wall_seconds"],
                                       rf_evaluations=0, optical_gradient_evaluations=timing["steps"]))
                 write_csv(output / "summary.csv", summaries)
                 write_csv(output / "mean_curve.csv", mean_curve(all_rows))
@@ -121,6 +147,7 @@ def run_trace(args, cfg, targets, plan):
                     with torch.no_grad():
                         _, hard, printed, aerial = evaluate(proxy, mask, target.cpu().numpy().astype(bool))
                     save_evaluation(best, hard, printed, aerial, target.cpu().numpy().astype(bool))
+
                 write_json(output / "run_status.json", dict(status="running", completed_samples=len(summaries)))
         write_json(output / "run_status.json", dict(status="complete", completed_samples=len(summaries)))
         print(f"Output: {output}", flush=True)
@@ -140,6 +167,7 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--max-samples", type=int, default=10)
     parser.add_argument("--max-iterations", type=int, default=150)
+    parser.add_argument("--save-every", type=int, default=1, help="Mask/optional print PNG interval; always save final step")
     parser.add_argument("--tv-weight", type=float, default=0.01)
     parser.add_argument("--binary-weight", type=float, default=0.001)
     parser.add_argument("--area-weight", type=float, default=0.08)
@@ -148,13 +176,14 @@ def main(argv=None):
     parser.add_argument("--allow-proxy-basis-mismatch", action="store_true")
     parser.add_argument("--run", action="store_true")
     args = parser.parse_args(argv)
-    if args.max_samples < 0 or args.max_iterations <= 0:
-        parser.error("max-samples must be >=0 and max-iterations must be >0")
+    if args.max_samples < 0 or args.max_iterations <= 0 or args.save_every <= 0:
+        parser.error("max-samples must be >=0; max-iterations/save-every must be >0")
     if any(not math.isfinite(value) or value < 0 for value in (args.tv_weight, args.binary_weight, args.area_weight)):
         parser.error("Penalty weights must be finite and non-negative")
     cfg, targets, plan = prepare(args)
     print(f"Plan: {plan['sample_count']} saved validation targets, seed={plan['seed']}, "
-          f"{cfg.iterations} fixed Adam steps, IoU/time every 10 steps; early_stop=False", flush=True)
+          f"{cfg.iterations} fixed Adam steps, IoU/geometry every step; "
+          f"save masks every {args.save_every} steps plus final; early_stop=False", flush=True)
     if args.run:
         run_trace(args, cfg, targets, plan)
     else:

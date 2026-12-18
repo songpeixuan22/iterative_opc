@@ -29,6 +29,25 @@ class InferenceTests(unittest.TestCase):
         self.target[4:12, 5:11] = 1
         self.proxy = Proxy()
 
+    def test_portable_recording_matches_training_inference_at_multiple_budgets(self):
+        from ilt_flowdps.training.sft import SFTConfig, sample_sft_mask as training_sample
+
+        noise = torch.randn((1, 1, 16, 16), generator=torch.Generator().manual_seed(42))
+        prior = lambda state, time: state * .01 + .02
+        for nfe in (2, 4, 15):
+            cfg = ValidationConfig(device="cpu", image_size=16, flow_steps=nfe, inner_steps=3)
+            original, _ = sample_sft_mask(prior, self.proxy, self.target, noise, cfg)
+            endpoints = []
+            recorded, _ = sample_sft_mask(prior, self.proxy, self.target, noise, cfg,
+                                          on_endpoint=lambda mask, time: endpoints.append(time))
+            train_cfg = SFTConfig(device="cpu", image_size=16, flow_steps=nfe,
+                                  inner_steps=3, inner_solver="proxy-tv")
+            reference, _ = training_sample(prior, self.proxy, self.target, noise, train_cfg)
+            torch.testing.assert_close(original, reference, rtol=0, atol=0)
+            torch.testing.assert_close(recorded, reference, rtol=0, atol=0)
+            self.assertEqual(len(endpoints), nfe)
+            self.assertFalse(recorded.requires_grad)
+
     def test_functional_adam_matches_pixelilt_with_the_same_initial_logits(self):
         cfg = replace(proxy_tv_config(5), mask_filter_sigma_px=0.8, log_every=1,
                       mask_beta_end=1.8, resist_beta_end=8.0)

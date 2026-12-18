@@ -12,6 +12,8 @@ dependencies = ["torch>=2.1", "numpy", "scipy", "matplotlib", "pillow", "tqdm",
     "hopkins", "ilt", "hopkins_surrogate"]
 
 [project.scripts]
+ilt-flowdps-sft = "ilt_flowdps.training.sft:main"
+ilt-flowdps-inspect-data = "ilt_flowdps.data.inspect:main"
 ilt-flowdps-benchmark = "ilt_flowdps.benchmark.cli:main"
 ilt-flowdps-compare = "ilt_flowdps.benchmark.compare_sft:main"
 ilt-flowdps-tv-trace = "ilt_flowdps.benchmark.trace_proxy_tv:main"

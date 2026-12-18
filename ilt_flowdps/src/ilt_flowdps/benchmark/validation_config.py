@@ -8,20 +8,7 @@ import torch
 
 from ..physics.lithography import LithographyObjective
 from ..sampling.flowdps import FlowConfig, sample_flowdps
-
-
-@dataclass(frozen=True)
-class InferenceBudget:
-    max_nfe: int | None = None
-    max_optical_updates: int | None = None
-    max_cg_iterations: int | None = None
-
-    def __post_init__(self):
-        for name in ("max_nfe", "max_optical_updates", "max_cg_iterations"):
-            value = getattr(self, name)
-            minimum = 1 if name == "max_nfe" else 0
-            if value is not None and (type(value) is not int or value < minimum):
-                raise ValueError(f"{name} must be None or an integer >= {minimum}")
+from ..training.budget import InferenceBudget
 
 
 @dataclass(frozen=True)
@@ -86,7 +73,7 @@ class ValidationConfig:
 
 
 @torch.no_grad()
-def sample_sft_mask(model, proxy, target, noise, config):
+def sample_sft_mask(model, proxy, target, noise, config, *, on_endpoint=None):
     """Frozen RF/SFT + per-NFE Proxy-TV, including the original noise bridge."""
     from ilt.config import OptimizationConfig
 
@@ -96,7 +83,19 @@ def sample_sft_mask(model, proxy, target, noise, config):
                       inner_solver="proxy-tv", encoding="signed", polarity="feature-low",
                       scale=config.dps_scale, max_guidance_rms=config.max_guidance_rms,
                       min_clean_weight=config.min_clean_weight)
-    return sample_flowdps(model, objective, noise, flow, label="sft-flowdps", show_progress=False)
+    refiner = None
+    if on_endpoint is not None:
+        from ..physics.lithography import to_mask
+        from ..sampling.proxy_tv import proxy_tv_config, refine_proxy_tv
+
+        def refiner(clean, time):
+            mask, loss, _ = refine_proxy_tv(to_mask(clean, "signed", "feature-low"),
+                                            proxy, target, proxy_tv_config(config.inner_steps))
+            on_endpoint(mask, time)
+            return (1.0 - 2.0 * mask)[None, None], loss
+
+    return sample_flowdps(model, objective, noise, flow, label="sft-flowdps", show_progress=False,
+                          endpoint_refiner=refiner)
 
 
 @contextmanager

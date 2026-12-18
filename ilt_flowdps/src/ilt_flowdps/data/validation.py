@@ -1,6 +1,7 @@
 """Portable selection of the exact saved SFT validation targets."""
 
 import hashlib
+import json
 
 from .paired_png import _index_pngs, read_png
 
@@ -33,3 +34,18 @@ def select_validation_targets(record, target_dir, max_samples):
                             noise_seed=(config["seed"] + 1000000 + positions[sample_id]) % 2**63,
                             target_sha256=sha256(targets[sample_id])))
     return samples, targets
+
+
+def selection_manifest(record, samples):
+    train = record["contract"]["train_ids"]
+    validation = record["contract"]["validation_ids"]
+    ids = [item["sample_id"] for item in samples]
+    if set(ids) & set(train) or not set(ids) <= set(validation):
+        raise ValueError("Evaluation IDs must be held out from SFT optimizer updates")
+    def digest(value):
+        return hashlib.sha256(json.dumps(value, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+    return dict(samples=samples, selection_id=digest(samples), sampling="saved_validation_order_prefix",
+                train_count=len(train), validation_count=len(validation),
+                train_ids_sha256=digest(train), validation_ids_sha256=digest(validation),
+                selected_training_overlap=[], role="validation_used_for_checkpoint_selection",
+                prior_pretraining_exclusion="not established")

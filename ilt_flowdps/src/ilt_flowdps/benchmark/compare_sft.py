@@ -13,14 +13,15 @@ from time import perf_counter
 import torch
 
 from ..data.paired_png import read_png
-from ..data.validation import select_validation_targets, sha256
+from ..data.validation import select_validation_targets, selection_manifest, sha256
+from ..physics.geometry import SUMMARY_FIELDS, GeometryEvaluator, geometry_contract
 from ..prior.checkpoint import DEFAULT_RF_CHECKPOINT, load_prior
-from .validation_config import evaluation_device
-from .validation_config import InferenceBudget, ValidationConfig, sample_sft_mask
+from .validation_config import InferenceBudget, ValidationConfig, sample_sft_mask, evaluation_device
 from ..sampling.proxy_tv import proxy_tv_config
 from ..physics.lithography import load_optics
 from ..physics.pixel_ilt import optimize_mask
-from .report import evaluate, save_evaluation, write_csv, write_json
+from .report import evaluate, save_binary, save_evaluation, write_csv, write_json
+from .snapshots import RECORDING_CONTRACT, SnapshotRecorder
 
 
 ROOT = Path(__file__).resolve().parents[4]
@@ -38,7 +39,7 @@ def method_contract(plan, method):
 
 
 def reusable_rows(directory, plan):
-    """Read-only import; a changed RF NFE never reuses the old RF metrics."""
+    """Read-only import; changed RF NFE/inner budgets invalidate old RF metrics."""
     if directory is None:
         return [], None
     previous = json.loads((directory / "run_config.json").read_text(encoding="utf-8"))
@@ -51,6 +52,8 @@ def reusable_rows(directory, plan):
     for sample_id in saved.keys() & current.keys():
         if saved[sample_id] != current[sample_id]:
             raise ValueError(f"Reuse target/index/noise mismatch for sample {sample_id}")
+    if previous.get("recording_contract") != plan.get("recording_contract"):
+        return [], None  # Old runs lack per-step masks/geometry and use different timing instrumentation.
     integers = {"dataset_index", "noise_seed", "rf_evaluations", "optical_gradient_evaluations",
                 "steps", "best_step", "false_positive_pixels", "false_negative_pixels", "mask_components"}
     floats = {"seconds", "feature_iou", "clear_iou", "contour_mean_nm", "pixel_error_fraction", "mask_feature_fraction"}
@@ -87,19 +90,22 @@ def reusable_rows(directory, plan):
 def prepare(args):
     record = json.loads((args.sft_run_dir / "run_config.json").read_text(encoding="utf-8"))
     raw = dict(record["config"])
-    raw["device"] = args.device
     config = ValidationConfig.from_record(raw, args.device)
     config.validate(training=True)
     training_flow_steps = config.flow_steps
+    training_inner_steps = config.inner_steps
     saved_budget = asdict(config.inference_budget)
-    if args.flow_steps:
-        # This is an explicit inference-budget experiment, not a training resume.
-        config = replace(config, flow_steps=args.flow_steps, inference_budget=InferenceBudget())
-        config.validate(training=False)
     if config.inner_solver != "proxy-tv":
         raise ValueError("This comparison requires the saved Proxy-TV SFT solver")
     if record["contract"]["proxy_tv"] != asdict(proxy_tv_config(config.inner_steps)):
         raise ValueError("Local Proxy-TV settings differ from the training contract")
+    if args.flow_steps or args.inner_steps:
+        # Check the saved training profile first, then explicitly override only
+        # inference budgets. The original checkpoint/contract remains unchanged.
+        config = replace(config, flow_steps=args.flow_steps or config.flow_steps,
+                         inner_steps=args.inner_steps or config.inner_steps,
+                         inference_budget=InferenceBudget())
+        config.validate(training=False)
     samples, targets = select_validation_targets(record, args.target_dir, args.max_samples)
     sft_checkpoint = args.sft_checkpoint or args.sft_run_dir / "best.pt"
     for path in (args.original_checkpoint, sft_checkpoint, args.proxy_checkpoint):
@@ -115,17 +121,22 @@ def prepare(args):
             or checkpoint.get("training_contract") != record["contract"]):
         raise ValueError("SFT checkpoint does not belong to the saved training contract")
     plan = dict(samples=samples, sample_count=len(samples),
+                sample_selection=selection_manifest(record, samples),
+                geometry=geometry_contract(), recording_contract=RECORDING_CONTRACT,
                 saved_validation_count=len(record["contract"]["validation_ids"]),
                 methods=args.methods,
-                standalone_proxy_tv=dict(config=asdict(proxy_tv_config(STANDALONE_TV_STEPS)),
+                standalone_proxy_tv=dict(config=asdict(proxy_tv_config(STANDALONE_TV_STEPS)), record_every=1,
                                          initialization="target_filtered_logits", early_stop=False),
                 flow_steps=config.flow_steps, inner_steps=config.inner_steps,
-                training_flow_steps=training_flow_steps, saved_inference_budget=saved_budget,
+                training_flow_steps=training_flow_steps, training_inner_steps=training_inner_steps,
+                saved_inference_budget=saved_budget,
                 inner_solver=config.inner_solver, rf_encoding="signed", rf_polarity="feature-low",
                 original_checkpoint_sha256=original_sha, sft_checkpoint_sha256=sha256(sft_checkpoint),
                 sft_step=checkpoint["step"], weights="ema", seed=config.seed,
                 proxy_checkpoint_sha256=record["contract"]["optics"]["checkpoint_sha256"],
-                training_basis=record["contract"]["optics"], proxy_tv=record["contract"]["proxy_tv"],
+                training_basis=record["contract"]["optics"],
+                training_proxy_tv=record["contract"]["proxy_tv"],
+                proxy_tv=asdict(proxy_tv_config(config.inner_steps)),
                 target_content_matches_cloud="not independently verifiable without cloud per-target hashes",
                 device=args.device, gpu_computation_started=False,
                 strict_proxy=not args.allow_proxy_basis_mismatch)
@@ -169,6 +180,9 @@ def write_results(output, rows, plan):
                             rf_evaluations_per_sample=group[0]["rf_evaluations"],
                             optical_gradient_evaluations_per_sample=group[0]["optical_gradient_evaluations"],
                             reused_samples=sum(bool(row.get("reused")) for row in group)))
+        for key in SUMMARY_FIELDS:
+            values = [float(row[key]) for row in group if row.get(key) is not None]
+            methods[-1][f"mean_{key}"] = statistics.mean(values) if values else None
     write_csv(output / "summary.csv", methods)
     summary = dict(samples=len(paired), methods=methods)
     for name in plan["methods"]:
@@ -188,6 +202,7 @@ def write_results(output, rows, plan):
     print(f"Output: {output}", flush=True)
 
 
+
 def run_comparison(args, config, plan, targets, sft_checkpoint):
     output = args.output or ROOT / "ilt_flowdps/runs" / datetime.now().strftime("compare-sft-%Y%m%d-%H%M%S-%f")
     output = output.resolve()
@@ -201,6 +216,7 @@ def run_comparison(args, config, plan, targets, sft_checkpoint):
     if output.exists() and any(output.iterdir()):
         raise ValueError(f"Output directory is not empty: {output}")
     output.mkdir(parents=True, exist_ok=True)
+    write_json(output / "sample_manifest.json", plan["sample_selection"])
     write_json(output / "run_status.json", dict(status="running"))
     rows = list(plan["reused_rows"])
     if rows:
@@ -223,7 +239,8 @@ def run_comparison(args, config, plan, targets, sft_checkpoint):
                         gpu=torch.cuda.get_device_name(device) if device.type == "cuda" else None,
                         runtime=dict(torch=str(torch.__version__), dtype="float32", batch_size=1,
                                      cpu_threads=torch.get_num_threads(),
-                                     idle_seconds=0, cooldown_seconds=0),
+                                     idle_seconds=0,
+                                     cooldown_seconds=0),
                         runtime_basis=basis, basis_matches_training=basis == plan["training_basis"]["actual_basis"],
                         basis_matches_checkpoint=basis == plan["training_basis"]["expected_basis"],
                         strict_proxy=not args.allow_proxy_basis_mismatch)
@@ -249,14 +266,19 @@ def run_comparison(args, config, plan, targets, sft_checkpoint):
                 if path is not None:
                     model, metadata = load_prior(path, device, config.image_size)
 
-                def solve(target, noise, *, warmup=False):
+                def solve(target, noise, *, warmup=False, recorder=None):
                     if name == "proxy-tv":
                         options = replace(tv_config, iterations=1) if warmup else tv_config
                         with torch.enable_grad():
                             return optimize_mask(proxy, target, options, "tv", options.tv_weight,
-                                                 label="proxy-tv", on_step=None, show_progress=False)
+                                                 label="proxy-tv", on_step=None, show_progress=False,
+                                                 record_every=1 if recorder else None, on_snapshot=recorder)
                     with torch.no_grad():
-                        mask, history = sample_sft_mask(model, proxy, target, noise, config)
+                        if recorder is None:
+                            mask, history = sample_sft_mask(model, proxy, target, noise, config)
+                        else:
+                            mask, history = sample_sft_mask(model, proxy, target, noise, config,
+                                                            on_endpoint=record_endpoint)
                     return mask, history, dict(steps=config.flow_steps, best_step=None,
                                                stop_reason="sampling schedule completed")
 
@@ -269,31 +291,58 @@ def run_comparison(args, config, plan, targets, sft_checkpoint):
                     # Warmup is excluded for all three methods.
                     if number == 1:
                         solve(target, noise, warmup=True)
+
+                    folder = output / name / sample["sample_id"]
+                    truth = target.cpu().numpy().astype(bool)
+                    recorder = SnapshotRecorder(folder, truth, optics.pixel_size_nm, args.save_images)
+                    diagnostic_seconds, endpoint_step = 0.0, 0
+
+                    def record_endpoint(soft_mask, time):
+                        nonlocal diagnostic_seconds, endpoint_step
+                        if device.type == "cuda":
+                            torch.cuda.synchronize(device)
+                        snapshot_started = perf_counter()
+                        endpoint_step += 1
+                        optical = (soft_mask >= 0.5).float()
+                        point, hard, printed, _ = evaluate(proxy, optical, truth)
+                        recorder(dict(step=endpoint_step, time=time,
+                                      evaluation_state="post_tv_clean_endpoint_before_bridge",
+                                      iou=point["feature_iou"], elapsed_seconds=snapshot_started - started,
+                                      optimization_seconds=snapshot_started - started - diagnostic_seconds,
+                                      rf_evaluations=endpoint_step,
+                                      optical_gradient_evaluations=endpoint_step * config.inner_steps), optical, printed)
+                        diagnostic_seconds += perf_counter() - snapshot_started
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
                     started = perf_counter()
-                    mask, history, optimization = solve(target, noise)
+                    mask, history, optimization = solve(target, noise, recorder=recorder)
                     if device.type == "cuda":
                         torch.cuda.synchronize(device)
-                    seconds = perf_counter() - started
+                    wall_seconds = perf_counter() - started
+                    seconds = (optimization["optimization_seconds"] if name == "proxy-tv"
+                               else wall_seconds - diagnostic_seconds)
                     with torch.no_grad():
                         metrics, hard, printed, aerial = evaluate(proxy, (mask >= 0.5).float(),
                                                                   target.cpu().numpy().astype(bool))
+                    geometry = recorder.geometry(hard)
+                    save_binary(folder / "mask.png", hard)
                     row = dict(model=name, sample_id=sample["sample_id"],
                                dataset_index=sample["dataset_index"],
                                noise_seed=sample["noise_seed"] if name != "proxy-tv" else None,
-                               seconds=seconds, rf_evaluations=config.flow_steps if name != "proxy-tv" else 0,
+                               seconds=seconds, solver_wall_seconds=wall_seconds,
+                               diagnostic_seconds=optimization.get("diagnostic_seconds", diagnostic_seconds),
+                               rf_evaluations=config.flow_steps if name != "proxy-tv" else 0,
                                optical_gradient_evaluations=(config.flow_steps * config.inner_steps
                                                              if name != "proxy-tv" else optimization["steps"]),
                                steps=optimization["steps"], best_step=optimization["best_step"],
-                               stop_reason=optimization["stop_reason"], reused=False, source_run=output.name, **metrics)
+                               stop_reason=optimization["stop_reason"], reused=False, source_run=output.name,
+                               **metrics, **geometry)
                     rows.append(row)
                     write_csv(output / "per_sample.csv", rows)
                     if args.save_images:
-                        folder = output / name / sample["sample_id"]
-                        folder.mkdir(parents=True)
                         save_evaluation(folder, hard, printed, aerial, target.cpu().numpy().astype(bool))
                         write_csv(folder / "history.csv", history)
+
                     if number == 1 or number % args.report_every == 0 or number == len(pending):
                         print(f"{name}: computed {number}/{len(pending)}, reused {len(completed)} | ID={sample['sample_id']} | "
                               f"IoU={metrics['feature_iou']:.6f} | {seconds:.2f}s", flush=True)
@@ -317,6 +366,8 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda:0" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--methods", nargs="+", choices=METHODS, default=list(METHODS))
     parser.add_argument("--flow-steps", type=int, default=0, help="0 keeps the trained NFE; positive overrides RF inference NFE")
+    parser.add_argument("--inner-steps", type=int, default=0,
+                        help="0 keeps trained Adam steps per NFE; positive overrides both RF methods")
     parser.add_argument("--reuse-results-dir", type=Path, help="Read compatible completed rows; never overwrite the old run")
     parser.add_argument("--max-samples", type=int, default=0, help="0 uses all saved validation IDs")
     parser.add_argument("--output", type=Path)
@@ -325,8 +376,8 @@ def main(argv=None):
     parser.add_argument("--allow-proxy-basis-mismatch", action="store_true")
     parser.add_argument("--run", action="store_true", help="Without --run, only CPU preflight is performed")
     args = parser.parse_args(argv)
-    if args.max_samples < 0 or args.report_every <= 0 or args.flow_steps < 0:
-        parser.error("max-samples/flow-steps must be >=0 and report-every must be >0")
+    if args.max_samples < 0 or args.report_every <= 0 or args.flow_steps < 0 or args.inner_steps < 0:
+        parser.error("max-samples/flow-steps/inner-steps must be >=0 and report-every must be >0")
     if len(set(args.methods)) != len(args.methods):
         parser.error("Pass each method once")
     config, plan, targets, checkpoint = prepare(args)

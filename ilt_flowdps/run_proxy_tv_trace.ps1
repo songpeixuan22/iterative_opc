@@ -1,4 +1,4 @@
-# Standalone Proxy-TV on the saved validation subset, with IoU/time every 10 steps.
+# Standalone Proxy-TV on the saved validation subset, with IoU/geometry every step and configurable mask saving.
 [CmdletBinding()]
 param(
     [string]$Python = '',
@@ -8,6 +8,7 @@ param(
     [string]$Device = 'cuda:0',
     [ValidateRange(0, 2147483647)][int]$MaxSamples = 10,
     [ValidateRange(1, 2147483647)][int]$MaxIterations = 150,
+    [ValidateRange(1, 2147483647)][int]$SaveEvery = 1,
     [double]$TvWeight = 0.01,
     [double]$BinaryWeight = 0.001,
     [double]$AreaWeight = 0.08,
@@ -43,7 +44,7 @@ if ($Run) {
 $pythonArgs = @('-u', '-m', 'ilt_flowdps.benchmark.trace_proxy_tv',
     '--sft-run-dir', $SftRunDir, '--proxy-checkpoint', $ProxyCheckpoint,
     '--target-dir', $TargetDir, '--device', $Device, '--max-samples', "$MaxSamples",
-    '--max-iterations', "$MaxIterations", '--tv-weight', "$TvWeight",
+    '--max-iterations', "$MaxIterations", '--save-every', "$SaveEvery", '--tv-weight', "$TvWeight",
     '--binary-weight', "$BinaryWeight", '--area-weight', "$AreaWeight", '--output', $OutputDir)
 if ($SaveImages) { $pythonArgs += '--save-images' }
 if ($AllowProxyBasisMismatch) { $pythonArgs += '--allow-proxy-basis-mismatch' }

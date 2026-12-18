@@ -12,6 +12,7 @@ param(
     [ValidateSet('original', 'sft', 'proxy-tv')]
     [string[]]$Methods = @('original', 'sft', 'proxy-tv'),
     [ValidateRange(0, 2147483647)][int]$FlowSteps = 0,
+    [ValidateRange(0, 2147483647)][int]$InnerSteps = 0,
     [string]$ReuseResultsDir = '',
     [Parameter(HelpMessage = 'Validation pairs per model: default 10; 0 uses the full saved split.')]
     [ValidateRange(0, 2147483647)][int]$MaxSamples = 10,
@@ -56,7 +57,7 @@ $pythonArgs = @('-u', '-m', 'ilt_flowdps.benchmark.compare_sft',
     '--sft-run-dir', $SftRunDir, '--original-checkpoint', $OriginalCheckpoint,
     '--sft-checkpoint', $SftCheckpoint, '--proxy-checkpoint', $ProxyCheckpoint,
     '--target-dir', $TargetDir, '--device', $Device, '--max-samples', "$MaxSamples",
-    '--output', $OutputDir, '--report-every', "$ReportEvery", '--flow-steps', "$FlowSteps")
+    '--output', $OutputDir, '--report-every', "$ReportEvery", '--flow-steps', "$FlowSteps", '--inner-steps', "$InnerSteps")
 $pythonArgs += '--methods'
 $pythonArgs += $Methods
 if ($ReuseResultsDir) { $pythonArgs += @('--reuse-results-dir', $ReuseResultsDir) }

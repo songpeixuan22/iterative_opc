@@ -1,6 +1,6 @@
 """CPU checks for frozen validation IDs, noise seeds, and paired evaluation."""
 
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import asdict
 import csv
 import io
@@ -18,8 +18,9 @@ import torch
 from ilt_flowdps.benchmark.compare_sft import main, prepare, run_comparison, sha256
 from ilt_flowdps.physics.pixel_ilt import optimize_mask
 from ilt_flowdps.benchmark.report import write_csv, write_json
-from ilt_flowdps.benchmark.validation_config import ValidationConfig, sample_sft_mask
-from ilt_flowdps.sampling.proxy_tv import proxy_tv_config
+from ilt_flowdps.benchmark.trace_proxy_tv import prepare as prepare_tv_trace
+from ilt_flowdps.training.sft import SFTConfig, sample_sft_mask
+from ilt_flowdps.training.proxy_tv import proxy_tv_config, refine_proxy_tv
 
 
 class Proxy(torch.nn.Module):
@@ -53,7 +54,8 @@ class CompareSFTTests(unittest.TestCase):
         original, proxy = weights / "source.pt", weights / "proxy.pt"
         torch.save({}, original)
         torch.save({}, proxy)
-        config = ValidationConfig(device="cpu", image_size=32, flow_steps=2, inner_steps=1, inner_solver="proxy-tv",
+        config = SFTConfig(mask_dir="unused-teacher", target_dir="cloud-targets", output_dir="cloud-run",
+                           device="cpu", image_size=32, flow_steps=2, inner_steps=1, inner_solver="proxy-tv",
                            supervision_mode="late-tv")
         contract = dict(train_ids=["1", "3", "5"], validation_ids=["4", "2"],
                         proxy_tv=asdict(proxy_tv_config(1)), optics=dict(
@@ -65,7 +67,7 @@ class CompareSFTTests(unittest.TestCase):
                                proxy_checkpoint=proxy, target_dir=targets, device="cpu", max_samples=0,
                                output=root / "output", report_every=1, save_images=True,
                                allow_proxy_basis_mismatch=True, methods=["original", "sft", "proxy-tv"],
-                               flow_steps=0, reuse_results_dir=None)
+                               flow_steps=0, inner_steps=0, reuse_results_dir=None)
         return args
 
     def cache_fixture(self):
@@ -165,6 +167,59 @@ class CompareSFTTests(unittest.TestCase):
         self.assertEqual(plan["execution"]["original"]["reuse"], 2)
         self.assertEqual(plan["execution"]["proxy-tv"]["compute"], 2)
 
+    def test_inner_steps_override_preserves_training_profile_and_invalidates_only_rf(self):
+        args = self.cache_fixture()
+        source = args.sft_run_dir / "run_config.json"
+        record = json.loads(source.read_text())
+        record["config"]["inference_budget"].update(max_nfe=2, max_optical_updates=2)
+        write_json(source, record)
+        saved = source.read_bytes()
+        args.inner_steps = 3
+        cfg, plan, _, _ = prepare(args)
+        self.assertEqual((cfg.flow_steps, cfg.inner_steps), (2, 3))
+        self.assertEqual(plan["training_inner_steps"], 1)
+        self.assertEqual(plan["training_proxy_tv"]["iterations"], 1)
+        self.assertEqual(plan["proxy_tv"]["iterations"], 3)
+        self.assertEqual(plan["saved_inference_budget"]["max_optical_updates"], 2)
+        self.assertIsNone(cfg.inference_budget.max_optical_updates)
+        self.assertEqual([plan["execution"][name]["reuse"] for name in args.methods], [0, 0, 2])
+        self.assertEqual(source.read_bytes(), saved)
+        # Explicitly requesting the saved value is identical to the default;
+        # older manifests without training_inner_steps remain reusable.
+        args.inner_steps = 1
+        plan = prepare(args)[1]
+        self.assertEqual([plan["execution"][name]["reuse"] for name in args.methods], [2, 2, 2])
+        args.inner_steps, args.flow_steps = 3, 4
+        self.assertEqual(prepare(args)[0].flow_steps, 4)
+        record["contract"]["proxy_tv"]["iterations"] = 99
+        write_json(source, record)
+        with self.assertRaisesRegex(ValueError, "training contract"):
+            prepare(args)
+
+    def test_negative_inner_steps_rejected_before_preflight(self):
+        with patch("ilt_flowdps.benchmark.compare_sft.prepare") as preflight, \
+                redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            main(["--sft-run-dir", "unused", "--inner-steps", "-1"])
+        preflight.assert_not_called()
+
+    def test_inner_steps_override_reaches_both_rf_solvers_and_records_actual_counts(self):
+        args = self.cache_fixture()
+        args.inner_steps = 3
+        cfg, plan, targets, checkpoint = prepare(args)
+        with patch("ilt_flowdps.benchmark.compare_sft.load_optics", return_value={"proxy": Proxy()}), \
+                patch("hopkins_surrogate.checkpoint.kernel_fingerprint", return_value={"test": 1}), \
+                patch("ilt_flowdps.benchmark.compare_sft.load_prior", side_effect=lambda *a: (Prior(), {})), \
+                patch("ilt_flowdps.sampling.proxy_tv.refine_proxy_tv", wraps=refine_proxy_tv) as refiner, \
+                patch("ilt_flowdps.benchmark.compare_sft.optimize_mask") as baseline, \
+                redirect_stdout(io.StringIO()):
+            run_comparison(args, cfg, plan, targets, checkpoint)
+        self.assertEqual(refiner.call_count, 12)  # 2 models x (warmup + 2 targets) x 2 NFE.
+        self.assertTrue(all(call.args[3].iterations == 3 for call in refiner.call_args_list))
+        baseline.assert_not_called()  # Standalone TV reuses its unchanged 150-step results.
+        summary = json.loads((args.output / "summary.json").read_text())
+        self.assertEqual([row["optical_gradient_evaluations_per_sample"]
+                          for row in summary["methods"]], [6, 6, 150])
+
     def test_changed_nfe_computes_only_rf_and_keeps_cached_tv_in_summary(self):
         args = self.cache_fixture()
         args.flow_steps = 3
@@ -195,6 +250,7 @@ class CompareSFTTests(unittest.TestCase):
     def test_single_selected_method_does_not_load_or_run_other_methods(self):
         args = self.fixture()
         args.methods = ["sft"]
+        args.save_images = False
         cfg, plan, targets, checkpoint = prepare(args)
         with patch("ilt_flowdps.benchmark.compare_sft.load_optics", return_value={"proxy": Proxy()}), \
                 patch("hopkins_surrogate.checkpoint.kernel_fingerprint", return_value={"test": 1}), \
@@ -207,15 +263,40 @@ class CompareSFTTests(unittest.TestCase):
         summary = json.loads((args.output / "summary.json").read_text())
         self.assertEqual([item["method"] for item in summary["methods"]], ["sft"])
         self.assertNotIn("mean_delta_iou", summary)
+        self.assertTrue((args.output / "sft/4/mask.png").exists())
+        self.assertTrue((args.output / "sft/4/steps/step_000001/mask.png").exists())
+        self.assertFalse((args.output / "sft/4/steps/step_000001/proxy_printed.png").exists())
+
+    def test_both_entry_points_select_identical_cohorts_for_each_sample_count(self):
+        args = self.fixture()
+        for count in (0, 1, 2, 10):
+            args.max_samples = count
+            _, flow_plan, _, _ = prepare(args)
+            trace_args = SimpleNamespace(sft_run_dir=args.sft_run_dir, target_dir=args.target_dir,
+                proxy_checkpoint=args.proxy_checkpoint, device="cpu", max_samples=count,
+                max_iterations=150, tv_weight=.01, binary_weight=.001, area_weight=.08,
+                allow_proxy_basis_mismatch=True)
+            _, _, tv_plan = prepare_tv_trace(trace_args)
+            self.assertEqual(flow_plan["samples"], tv_plan["samples"])
+            self.assertEqual(flow_plan["sample_selection"], tv_plan["sample_selection"])
+
+    def test_old_recording_protocol_is_not_reused_as_new_geometry_measurements(self):
+        args = self.cache_fixture()
+        path = args.reuse_results_dir / "run_config.json"
+        old = json.loads(path.read_text())
+        old.pop("recording_contract")
+        write_json(path, old)
+        plan = prepare(args)[1]
+        self.assertTrue(all(item["reuse"] == 0 for item in plan["execution"].values()))
 
     def test_paired_run_reuses_noise_and_writes_equal_model_delta(self):
         args = self.fixture()
         config, plan, targets, checkpoint = prepare(args)
         noises = []
 
-        def sample(model, proxy, target, noise, config):
+        def sample(model, proxy, target, noise, config, **kwargs):
             noises.append(noise.clone())
-            return sample_sft_mask(model, proxy, target, noise, config)
+            return sample_sft_mask(model, proxy, target, noise, config, **kwargs)
 
         with patch("ilt_flowdps.benchmark.compare_sft.load_optics", return_value={"proxy": Proxy()}), \
                 patch("hopkins_surrogate.checkpoint.kernel_fingerprint", return_value={"test": 1}), \
@@ -247,6 +328,10 @@ class CompareSFTTests(unittest.TestCase):
         self.assertTrue((args.output / "original/4/mask.png").is_file())
         self.assertTrue((args.output / "sft/4/proxy_printed.png").is_file())
         self.assertTrue((args.output / "proxy-tv/4/mask.png").is_file())
+        self.assertTrue((args.output / "sft/4/steps/step_000002/mask.png").is_file())
+        self.assertTrue((args.output / "proxy-tv/4/steps/step_000150/mask.png").is_file())
+        with (args.output / "per_sample.csv").open() as stream:
+            self.assertTrue(all("relative_perimeter_density" in row for row in csv.DictReader(stream)))
         self.assertEqual(json.loads((args.output / "run_status.json").read_text())["status"], "complete")
 
 

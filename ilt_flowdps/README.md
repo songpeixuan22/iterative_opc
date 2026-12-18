@@ -4,6 +4,13 @@
 TV、小波、拉普拉斯 Adam 优化，以及实验性的 FlowDPS / FlowLPS / FlowSGS。
 全部方法输出的二值 mask 都交给同一个 Proxy 重新前向，生成统一指标与可视化。
 
+## PNG → SFT → 配对评测 → 时间曲线
+
+完整 SFT 数据流、损失、梯度、训练/恢复和 JSON 参数见 [SFT.md](SFT.md)。
+推理、独立 TV、共同验证样本、逐步 IoU/几何指标、mask 保存及绘图见
+[VALIDATION.md](VALIDATION.md)。本仓库默认严格加载 Proxy 基底，不带某台工作站的功耗或节流设置。
+训练、验证和画图入口均使用下方已有依赖；权重和 PNG 需自行提供。
+
 ## 安装与快速运行
 
 在仓库根目录执行，使用已有的 Python >=3.10 / PyTorch 环境：

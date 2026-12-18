@@ -1,4 +1,4 @@
-"""Inference-only PixelILT Adam refinement for RF/SFT clean endpoints."""
+"""Functional PixelILT Adam updates, differentiable through the clean endpoint."""
 
 from dataclasses import replace
 import math
@@ -9,6 +9,7 @@ from hopkins.resist.models import gaussian_blur2d
 from ilt.config import OptimizationConfig
 from ilt.optimization.losses import boundary_weight_map, ilt_loss
 from ilt.utils.metrics import binary_iou
+
 
 
 def proxy_tv_config(steps):
@@ -26,16 +27,16 @@ def _safe_sqrt(value):
                        torch.zeros_like(value))
 
 
-def refine_proxy_tv(initial_mask, imaging, target, cfg):
+def refine_proxy_tv(initial_mask, imaging, target, cfg, *, differentiable=False):
     """Return the soft candidate selected by PixelILT's hard-print IoU checks.
 
-    The functional Adam arithmetic matches the SFT inference path. Only mask
-    logits require gradients; RF and Proxy parameters stay frozen.
+    Functional Adam preserves the update graph during SFT. Candidate indices
+    are discrete; gradients follow the selected soft mask, not hard resist/IoU.
     """
     if cfg.iterations <= 0 or cfg.early_stop:
-        raise ValueError("Proxy-TV requires positive fixed iterations and no early stop")
+        raise ValueError("Differentiable Proxy-TV requires positive fixed iterations and no early stop")
     with torch.enable_grad():
-        initial = initial_mask.detach()
+        initial = initial_mask if differentiable else initial_mask.detach()
         logits = torch.logit(initial.clamp(1e-6, 1 - 1e-6)) / cfg.mask_beta_start
         logits = logits.requires_grad_(True)
         window = torch.ones_like(target)
@@ -62,7 +63,7 @@ def refine_proxy_tv(initial_mask, imaging, target, cfg):
             mask = mask_at(logits, mask_beta)
             loss, _ = ilt_loss(mask, soft_resist(imaging(mask), threshold, resist_beta),
                                target, weights, cfg.tv_weight, cfg.binary_weight, cfg.area_weight)
-            gradient, = torch.autograd.grad(loss, logits, create_graph=False)
+            gradient, = torch.autograd.grad(loss, logits, create_graph=differentiable)
             norm = torch.linalg.vector_norm(gradient)
             gradient = gradient * (cfg.gradient_clip / (norm + 1e-6)).clamp(max=1.0)
             moment = moment.lerp(gradient, 0.1)
@@ -72,8 +73,10 @@ def refine_proxy_tv(initial_mask, imaging, target, cfg):
                 1 + math.cos(math.pi * step / cfg.iterations)) / 2
             denominator = _safe_sqrt(variance) / math.sqrt(1 - 0.999**completed) + 1e-8
             logits = logits.addcdiv(moment, denominator, value=-lr / (1 - 0.9**completed))
-            logits = logits.detach().requires_grad_(True)
-            moment, variance = moment.detach(), variance.detach()
+            if not differentiable:
+                logits = logits.detach().requires_grad_(True)
+                moment, variance = moment.detach(), variance.detach()
+
             if step % cfg.log_every == 0 or completed == cfg.iterations:
                 candidate = mask_at(logits, mask_beta)
                 with torch.no_grad():
@@ -83,5 +86,5 @@ def refine_proxy_tv(initial_mask, imaging, target, cfg):
                 history.append(dict(step=completed, loss=float(loss.detach()), iou=iou))
         if not torch.isfinite(best_mask).all() or not torch.isfinite(loss):
             raise FloatingPointError("Non-finite Proxy-TV iterate")
-        result = best_mask.detach()
+        result = best_mask if differentiable else best_mask.detach()
         return result, loss.detach(), dict(steps=cfg.iterations, best_step=best_step, history=history)
